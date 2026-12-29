@@ -1,0 +1,127 @@
+rules_version = '2';
+
+// عدّاء المعرفة: لا يلعب إلا من معه رمز مدرسة أو من وافق عليه المعلم. الطالب يكتب نتيجته فقط، والمعلم وحده يدير.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function mail() { return request.auth.token.get('email', '').lower(); }
+    function verified() { return request.auth.token.get('email_verified', false) == true; }
+    function isTeacher() { return signedIn() && verified() && mail() == 'abdrheem.111@gmail.com'; }
+
+    // حساب Google وافق عليه المعلم، أو نطاق مدرسة كامل
+    function isAllowed() {
+      return signedIn() && verified() && mail().matches('.+@.+') && (
+        exists(/databases/$(database)/documents/allowed/$(mail())) ||
+        exists(/databases/$(database)/documents/allowed/$('@' + mail().split('@')[1])));
+    }
+    // طالب دخل برمز المدرسة
+    function session() { return get(/databases/$(database)/documents/sessions/$(uid())).data; }
+    function hasSession() { return signedIn() && exists(/databases/$(database)/documents/sessions/$(uid())); }
+    function isMember() { return hasSession() && get(/databases/$(database)/documents/members/$(session().pid)).data.off == false; }
+    function school() { return get(/databases/$(database)/documents/config/school).data; }
+    function mayPlay() { return isTeacher() || (signedIn() && school().open == true && (isMember() || isAllowed())); }
+
+    // الرمز صالح: موجود، غير موقوف، ولم تنته مدته
+    function codeOk(c) {
+      return exists(/databases/$(database)/documents/codes/$(c))
+        && get(/databases/$(database)/documents/codes/$(c)).data.on == true
+        && (get(/databases/$(database)/documents/codes/$(c)).data.until == null
+            || get(/databases/$(database)/documents/codes/$(c)).data.until > request.time);
+    }
+
+    // اسم المدرسة وحالة القفل والبطولة: يقرؤها الجميع ويغيّرها المعلم فقط
+    match /config/{id} { allow get: if true; allow write: if isTeacher(); }
+
+    // مفتاح تشغيل اللعبة: لا يصل إلا لمن يحق له اللعب
+    match /secrets/{id} { allow get: if mayPlay(); allow write: if isTeacher(); }
+
+    match /codes/{code} { allow get: if signedIn(); allow list, write: if isTeacher(); }
+
+    // الصور السرية (مشفّرة): لا يقرؤها أحد غير المعلم
+    match /keys/{pid} {
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['key', 'code', 'at'])
+        && request.resource.data.key is string && request.resource.data.key.size() == 64
+        && request.resource.data.at == request.time && codeOk(request.resource.data.code)
+        && existsAfter(/databases/$(database)/documents/members/$(pid));
+      allow read, delete: if isTeacher();
+    }
+
+    // هذا الجهاز لأي طالب: لا ينجح إلا بالصور السرية الصحيحة
+    match /sessions/{id} {
+      allow get, delete: if signedIn() && uid() == id;
+      allow create, update: if signedIn() && uid() == id
+        && request.resource.data.keys().hasOnly(['pid', 'key', 'at']) && request.resource.data.at == request.time
+        && getAfter(/databases/$(database)/documents/keys/$(request.resource.data.pid)).data.key == request.resource.data.key;
+    }
+
+    // الطالب في بطولة المدرسة
+    match /members/{pid} {
+      function mine() { return hasSession() && session().pid == pid; }
+      function was(k) { return resource.data.p.get(k, 0); }
+      function now(k) { return request.resource.data.p[k]; }
+      function weekKey() { return 'w' + string(int((request.time.toMillis() - 244800000) / 604800000)); }
+      function goodRound() {
+        let sk = 's' + string(school().season);
+        let ck = 'k' + string(school().season) + '_' + resource.data.cls;
+        let wk = weekKey();
+        let d = request.resource.data.p.all - was('all');
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['p', 'runs', 'ok', 'no', 'last', 'seen'])
+          && request.resource.data.p.diff(resource.data.p).affectedKeys().hasOnly(['all', sk, ck, wk])
+          && d >= 0 && d <= 400 && now(sk) == was(sk) + d && now(ck) == was(ck) + d && now(wk) == was(wk) + d
+          && request.resource.data.runs == resource.data.runs + 1
+          && request.resource.data.ok - resource.data.ok <= 200 && request.resource.data.ok >= resource.data.ok
+          && request.resource.data.no >= resource.data.no
+          && request.resource.data.last == request.time
+          && request.time > resource.data.last + duration.value(15, 's');
+      }
+      allow get: if signedIn();
+      allow list: if mayPlay();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['name', 'cls', 'code', 'av', 'at', 'last', 'seen', 'p', 'runs', 'ok', 'no', 'off'])
+        && request.resource.data.name is string && request.resource.data.name.size() >= 2 && request.resource.data.name.size() <= 40
+        && request.resource.data.cls.matches('^[0-9]{1,2}-[0-9]{1,2}$')
+        && request.resource.data.av is string && request.resource.data.av.size() <= 12
+        && request.resource.data.p == {} && request.resource.data.runs == 0 && request.resource.data.ok == 0 && request.resource.data.no == 0
+        && request.resource.data.off == false && request.resource.data.at == request.time
+        && codeOk(request.resource.data.code)
+        && getAfter(/databases/$(database)/documents/sessions/$(uid())).data.pid == pid;
+      allow update: if isTeacher() || (mine() && resource.data.off == false && school().open == true && (
+        goodRound() ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['av', 'seen'])
+          && request.resource.data.av is string && request.resource.data.av.size() <= 12 && request.resource.data.seen == request.time)));
+      allow delete: if isTeacher();
+    }
+
+    // قائمة حسابات Google التي وافق عليها المعلم
+    match /allowed/{id} {
+      allow get: if isTeacher() || (signedIn() && verified() && (id == mail() || id == '@' + mail().split('@')[1]));
+      allow list, write: if isTeacher();
+    }
+    match /requests/{id} {
+      allow create, update: if signedIn() && verified() && uid() == id
+        && request.resource.data.keys().hasOnly(['name', 'email', 'at', 'device'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        && request.resource.data.email == mail();
+      allow read, delete: if isTeacher();
+    }
+    match /players/{id} {
+      allow get: if isTeacher() || (signedIn() && uid() == id);
+      allow list: if isTeacher();
+      allow create, update: if (isTeacher() || isAllowed()) && uid() == id
+        && request.resource.data.keys().hasOnly(['name', 'email', 'photo', 'firstSeen', 'lastSeen', 'visits', 'runs', 'device'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80;
+      allow delete: if isTeacher();
+    }
+    match /visits/{id} {
+      allow create: if mayPlay() && request.resource.data.uid == uid()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'at', 'device']);
+      allow read, delete: if isTeacher();
+    }
+    match /results/{id} {
+      allow create: if mayPlay() && request.resource.data.uid == uid()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'at', 'board', 'mode', 'bank', 'value', 'detail', 'correct', 'wrong', 'device', 'pid', 'cls', 'pts']);
+      allow read, delete: if isTeacher();
+    }
+  }
+}
